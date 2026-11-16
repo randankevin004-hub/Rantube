@@ -1,9 +1,17 @@
 package com.rantube.app
 
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.ContentValues
 import android.content.Intent
 import android.content.ClipboardManager
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
@@ -11,7 +19,7 @@ import android.os.Build
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.media.MediaScannerConnection
-import android.view.ViewGroup
+import android.util.Rational
 import android.webkit.WebChromeClient
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -21,6 +29,11 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.core.content.FileProvider
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -56,16 +69,20 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -121,10 +138,11 @@ private val Mint = Color(0xFF6BE7C8)
 private val Canvas = Color(0xFF0B1219)
 
 private enum class AppTab(val label: String, val mark: String) {
-    Home("Home", "⌂"), Browse("Browse", "◎"), Downloads("Downloads", "↓"), Vault("Vault", "▣"), Library("Library", "▤")
+    Home("Home", "⌂"), Browse("Browser", "◎"), Downloads("Downloads", "↓"), Vault("Vault", "▣"), Library("My files", "▤")
 }
 
 private data class MediaEntry(val uri: String, val title: String)
+private data class BrowserTab(val id: String, val url: String, val title: String)
 private data class DownloadEntry(
     val id: String,
     val title: String,
@@ -132,23 +150,45 @@ private data class DownloadEntry(
     val progress: Int,
     val filePath: String?,
     val failureReason: String? = null,
-    val etaSeconds: Long? = null
+    val etaSeconds: Long? = null,
+    val sourceUrl: String? = null,
+    val formatLabel: String? = null,
+    val formatSelector: String? = null,
+    val audioOnly: Boolean = false
 )
+private enum class DownloadFilter { All, Video, Audio }
 private data class DownloadFormat(val label: String, val selector: String, val audioOnly: Boolean = false, val sizeBytes: Long? = null)
 private data class VaultEntry(val id: String, val title: String, val mimeType: String, val extension: String)
 private data class PageVideo(val title: String, val url: String)
 private data class SiteShortcut(val name: String, val url: String, val private: Boolean = false)
 
 class MainActivity : ComponentActivity() {
+    var pictureInPictureRequested: Boolean = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { RantubeApp() }
+        setContent { RantubeApp(initialIntent = intent) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        setContent { RantubeApp(initialIntent = intent) }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (pictureInPictureRequested && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            enterPictureInPictureMode(
+                PictureInPictureParams.Builder().setAspectRatio(Rational(16, 9)).build()
+            )
+        }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun RantubeApp() {
+private fun RantubeApp(initialIntent: Intent? = null) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = remember { context.getSharedPreferences("rantube", Context.MODE_PRIVATE) }
@@ -165,7 +205,11 @@ private fun RantubeApp() {
     var engineAttempt by remember { mutableStateOf(0) }
     var tab by remember { mutableStateOf(AppTab.Home) }
     var linkText by remember { mutableStateOf("") }
-    var browserStartUrl by remember { mutableStateOf("https://www.google.com") }
+    var browserTabs by remember {
+        mutableStateOf(listOf(BrowserTab(UUID.randomUUID().toString(), "https://www.google.com", "New tab")))
+    }
+    var activeBrowserTabId by remember { mutableStateOf(browserTabs.first().id) }
+    var browserHistoryStates by remember { mutableStateOf<Map<String, Bundle>>(emptyMap()) }
     var browserView by remember { mutableStateOf<WebView?>(null) }
     var browserAddress by remember { mutableStateOf("") }
     var mediaTitle by remember { mutableStateOf("") }
@@ -175,6 +219,7 @@ private fun RantubeApp() {
     var showAllFormats by remember { mutableStateOf(false) }
     var inspecting by remember { mutableStateOf(false) }
     var downloading by remember { mutableStateOf(false) }
+    var movingVaultFile by remember { mutableStateOf(false) }
     var extractionError by remember { mutableStateOf<String?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
     var selected by remember { mutableStateOf<MediaEntry?>(null) }
@@ -183,11 +228,180 @@ private fun RantubeApp() {
     var search by remember { mutableStateOf("") }
     var showPrivateShortcuts by remember { mutableStateOf(false) }
     var showAddShortcut by remember { mutableStateOf(false) }
+    var showManageShortcuts by remember { mutableStateOf(false) }
+    var showAddQuickLink by remember { mutableStateOf(false) }
+    var pendingVaultMove by remember { mutableStateOf<DownloadEntry?>(null) }
+    var selectedResult by remember { mutableStateOf<PageVideo?>(null) }
+    var wifiOnly by remember { mutableStateOf(prefs.getBoolean("wifi_only", false)) }
+    var includePlaylist by remember { mutableStateOf(prefs.getBoolean("include_playlist", false)) }
+    var downloadFilter by remember { mutableStateOf(DownloadFilter.All) }
+    var clipboardLink by remember { mutableStateOf<String?>(null) }
+    var dismissedClipboard by remember { mutableStateOf(prefs.getString("dismissed_clipboard", "").orEmpty()) }
+    var searchHistory by remember {
+        mutableStateOf(prefs.getString("search_history", "").orEmpty().lineSequence().map { it.trim() }.filter { it.isNotBlank() }.toList())
+    }
+    var recents by remember {
+        mutableStateOf(prefs.getString("recents", "").orEmpty().lineSequence().mapNotNull { row ->
+            val parts = row.split("|", limit = 2)
+            if (parts.size == 2 && parts[0].isNotBlank()) MediaEntry(parts[0], parts[1]) else null
+        }.toList())
+    }
+    var bookmarks by remember {
+        mutableStateOf(prefs.getString("bookmarks", "").orEmpty().lineSequence().mapNotNull { row ->
+            val parts = row.split("|", limit = 2)
+            if (parts.size == 2 && parts[0].isNotBlank() && parts[1].isNotBlank()) SiteShortcut(parts[0], parts[1]) else null
+        }.toList())
+    }
+    val defaultQuickLinks = listOf(
+        SiteShortcut("YouTube", "https://www.youtube.com"),
+        SiteShortcut("Instagram", "https://www.instagram.com"),
+        SiteShortcut("TikTok", "https://www.tiktok.com"),
+        SiteShortcut("Facebook", "https://www.facebook.com"),
+        SiteShortcut("Reddit", "https://www.reddit.com")
+    )
+    var quickLinks by remember {
+        mutableStateOf(prefs.getString("quick_links", null)?.let { saved ->
+            runCatching {
+                val array = JSONArray(saved)
+                (0 until array.length()).map { index ->
+                    val item = array.getJSONObject(index)
+                    SiteShortcut(item.getString("name"), item.getString("url"))
+                }
+            }.getOrNull()
+        } ?: defaultQuickLinks)
+    }
     var privateShortcuts by remember {
         mutableStateOf(prefs.getString("private_shortcuts", "").orEmpty().lineSequence().mapNotNull { row ->
             val parts = row.split("|", limit = 2)
             if (parts.size == 2 && parts[0].isNotBlank() && parts[1].isNotBlank()) SiteShortcut(parts[0], parts[1], true) else null
         }.toList())
+    }
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    fun readClipboardLink(): String? {
+        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val text = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+        val uri = runCatching { Uri.parse(text) }.getOrNull()
+        return if (uri?.scheme in setOf("http", "https") && !uri?.host.isNullOrBlank()) text else null
+    }
+
+    fun rememberSearch(value: String) {
+        val next = (listOf(value) + searchHistory).distinct().take(8)
+        searchHistory = next
+        prefs.edit().putString("search_history", next.joinToString("\n")).apply()
+    }
+
+    fun rememberRecent(url: String, title: String) {
+        val entry = MediaEntry(url, title.ifBlank { url })
+        val next = (listOf(entry) + recents.filterNot { it.uri == url }).take(8)
+        recents = next
+        prefs.edit().putString("recents", next.joinToString("\n") { "${it.uri}|${it.title}" }).apply()
+    }
+
+    fun saveBookmark(name: String, url: String) {
+        if (bookmarks.any { it.url == url }) return
+        val next = bookmarks + SiteShortcut(name.ifBlank { Uri.parse(url).host ?: "Site" }, url)
+        bookmarks = next
+        prefs.edit().putString("bookmarks", next.joinToString("\n") { "${it.name}|${it.url}" }).apply()
+    }
+
+    fun updateBookmarks(next: List<SiteShortcut>) {
+        bookmarks = next
+        prefs.edit().putString("bookmarks", next.joinToString("\n") { "${it.name}|${it.url}" }).apply()
+    }
+
+    fun updateQuickLinks(next: List<SiteShortcut>) {
+        quickLinks = next
+        val array = JSONArray()
+        next.forEach { shortcut ->
+            array.put(JSONObject().put("name", shortcut.name).put("url", shortcut.url))
+        }
+        prefs.edit().putString("quick_links", array.toString()).apply()
+    }
+
+    fun openBrowserUrl(url: String, newTab: Boolean = false) {
+        val active = browserTabs.firstOrNull { it.id == activeBrowserTabId }
+        if (newTab || active == null) {
+            val created = BrowserTab(UUID.randomUUID().toString(), url, Uri.parse(url).host ?: "New tab")
+            browserTabs = browserTabs + created
+            activeBrowserTabId = created.id
+        } else {
+            browserTabs = browserTabs.map { if (it.id == active.id) it.copy(url = url) else it }
+        }
+        browserAddress = url
+        tab = AppTab.Browse
+    }
+
+    fun saveBrowserTabState(id: String, view: WebView?) {
+        if (view == null || browserTabs.none { it.id == id }) return
+        val state = Bundle()
+        if (view.saveState(state) != null) browserHistoryStates = browserHistoryStates + (id to state)
+    }
+
+    fun recordBrowserPage(tabId: String, url: String, title: String) {
+        if (url.isBlank()) return
+        browserTabs = browserTabs.map { browserTab ->
+            if (browserTab.id == tabId) browserTab.copy(url = url, title = title.ifBlank { Uri.parse(url).host ?: url })
+            else browserTab
+        }
+        if (tabId == activeBrowserTabId) browserAddress = url
+        rememberRecent(url, title.ifBlank { Uri.parse(url).host ?: url })
+    }
+
+    fun closeBrowserTab(id: String) {
+        val remaining = browserTabs.filterNot { it.id == id }
+        browserHistoryStates = browserHistoryStates - id
+        if (remaining.isEmpty()) {
+            val replacement = BrowserTab(UUID.randomUUID().toString(), "https://www.google.com", "New tab")
+            browserTabs = listOf(replacement)
+            activeBrowserTabId = replacement.id
+            browserAddress = replacement.url
+            return
+        }
+        browserTabs = remaining
+        if (activeBrowserTabId == id) {
+            val replacement = remaining.last()
+            activeBrowserTabId = replacement.id
+            browserAddress = replacement.url
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val found = readClipboardLink()
+                clipboardLink = if (found != null && found != dismissedClipboard && found != linkText) found else null
+            } else if (event == Lifecycle.Event.ON_PAUSE) {
+                vaultUnlocked = false
+                vaultPlaybackFile?.let { file ->
+                    file.delete()
+                    vaultPlaybackFile = null
+                    selected = null
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(initialIntent) {
+        val intent = initialIntent ?: return@LaunchedEffect
+        val shared = when (intent.action) {
+            Intent.ACTION_SEND -> intent.getStringExtra(Intent.EXTRA_TEXT)
+            Intent.ACTION_VIEW -> intent.data?.toString()
+            else -> null
+        }
+        if (!shared.isNullOrBlank()) {
+            val cleaned = shared.trim()
+            val uri = runCatching { Uri.parse(cleaned) }.getOrNull()
+            if (uri?.scheme in setOf("http", "https") && !uri?.host.isNullOrBlank()) {
+                linkText = cleaned
+                openBrowserUrl(cleaned, newTab = true)
+            } else if (cleaned.isNotBlank()) {
+                linkText = cleaned
+            }
+        }
     }
 
     val mediaPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
@@ -351,24 +565,18 @@ private fun RantubeApp() {
         val uri = runCatching { Uri.parse(text) }.getOrNull()
         if (uri?.scheme in setOf("https", "http") && !uri?.host.isNullOrBlank()) {
             linkText = text
-            browserStartUrl = text
-            browserAddress = text
-            tab = AppTab.Browse
+            openBrowserUrl(text)
         } else {
-            browserStartUrl = "https://www.google.com/search?q=${Uri.encode(text)}"
-            browserAddress = browserStartUrl
-            tab = AppTab.Browse
+            openBrowserUrl("https://www.google.com/search?q=${Uri.encode(text)}")
         }
     }
 
     fun openShortcut(shortcut: SiteShortcut) {
-        browserStartUrl = shortcut.url
-        browserAddress = shortcut.url
-        tab = AppTab.Browse
+        openBrowserUrl(shortcut.url)
     }
 
-    BackHandler(enabled = tab == AppTab.Browse && browserView?.canGoBack() == true) {
-        browserView?.goBack()
+    BackHandler(enabled = selectedResult != null || tab == AppTab.Browse && browserView?.canGoBack() == true) {
+        if (selectedResult != null) selectedResult = null else browserView?.goBack()
     }
 
     MaterialTheme(colorScheme = MaterialTheme.colorScheme.copy(
@@ -387,14 +595,30 @@ private fun RantubeApp() {
         Scaffold(
             containerColor = Canvas,
             bottomBar = {
-                if (selected == null) BottomBar(tab = tab, onSelect = { tab = it; if (it != AppTab.Vault) vaultUnlocked = false })
+                if (selected == null && selectedResult == null) BottomBar(tab = tab, onSelect = { tab = it; if (it != AppTab.Vault) vaultUnlocked = false })
             }
         ) { insets ->
             Box(Modifier.fillMaxSize().padding(insets)) {
                 when {
                     selected != null -> PlayerScreen(
                         item = selected!!,
+                        sourceLabel = if (vaultPlaybackFile != null) "Private vault" else "My files",
                         onBack = { selected = null; vaultPlaybackFile?.let { it.delete() }; vaultPlaybackFile = null; vaultUnlocked = false }
+                    )
+                    selectedResult != null -> ResultDetailScreen(
+                        result = selectedResult!!,
+                        onBack = { selectedResult = null },
+                        onOpenPage = {
+                            val result = selectedResult ?: return@ResultDetailScreen
+                            selectedResult = null
+                            openBrowserUrl(result.url)
+                        },
+                        onDownload = {
+                            selectedResult?.let { result ->
+                                linkText = result.url
+                                inspectMedia(result.url)
+                            }
+                        }
                     )
                     tab == AppTab.Home -> HomeScreen(
                         linkText = linkText,
@@ -406,34 +630,90 @@ private fun RantubeApp() {
                         },
                         onSearch = { searchOrOpen() },
                         onShortcut = ::openShortcut,
+                        shortcuts = quickLinks,
+                        showManageShortcuts = showManageShortcuts,
+                        onManageShortcuts = { showManageShortcuts = !showManageShortcuts },
+                        onAddQuickLink = { showAddQuickLink = true },
+                        onMoveQuickLink = { shortcut, delta ->
+                            val index = quickLinks.indexOf(shortcut)
+                            val target = index + delta
+                            if (index >= 0 && target in quickLinks.indices) {
+                                val changed = quickLinks.toMutableList()
+                                val item = changed.removeAt(index)
+                                changed.add(target, item)
+                                updateQuickLinks(changed)
+                            }
+                        },
+                        onRemoveQuickLink = { shortcut -> updateQuickLinks(quickLinks - shortcut) },
                         privateShortcuts = privateShortcuts,
                         showPrivateShortcuts = showPrivateShortcuts,
                         onTogglePrivateShortcuts = { showPrivateShortcuts = !showPrivateShortcuts },
                         onAddPrivateShortcut = { showAddShortcut = true },
+                        onRemovePrivateShortcut = { shortcut ->
+                            privateShortcuts = privateShortcuts - shortcut
+                            prefs.edit().putString("private_shortcuts", privateShortcuts.joinToString("\n") { "${it.name}|${it.url}" }).apply()
+                        },
+                        onMovePrivateShortcut = { shortcut, delta ->
+                            val index = privateShortcuts.indexOf(shortcut)
+                            val target = index + delta
+                            if (index >= 0 && target in privateShortcuts.indices) {
+                                val changed = privateShortcuts.toMutableList()
+                                val item = changed.removeAt(index)
+                                changed.add(target, item)
+                                privateShortcuts = changed
+                                prefs.edit().putString("private_shortcuts", changed.joinToString("\n") { "${it.name}|${it.url}" }).apply()
+                            }
+                        },
                         onImport = { mediaPicker.launch(arrayOf("video/*", "audio/*")) },
                         onShareWebsite = { shareText(context, "Share Rantube", "Try Rantube: https://randankevin004-hub.github.io/Rantube/") },
                         onShareRepository = { shareText(context, "Share Rantube source", "Rantube source code: https://github.com/randankevin004-hub/Rantube") },
                         onLibrary = { tab = AppTab.Library },
-                        onDownloads = { tab = AppTab.Downloads }
+                        onDownloads = { tab = AppTab.Downloads },
+                        onBrowser = { tab = AppTab.Browse },
+                        onVault = { tab = AppTab.Vault; vaultUnlocked = false }
                     )
                     tab == AppTab.Browse -> BrowserScreen(
-                        startUrl = browserStartUrl,
+                        startUrl = browserTabs.firstOrNull { it.id == activeBrowserTabId }?.url ?: "https://www.google.com",
                         address = browserAddress,
+                        tabs = browserTabs,
+                        activeTabId = activeBrowserTabId,
+                        savedState = browserHistoryStates[activeBrowserTabId],
+                        speedDials = quickLinks,
+                        bookmarks = bookmarks,
+                        history = recents,
                         onAddressChange = { browserAddress = it },
                         onSearch = { value ->
                             val trimmed = value.trim()
                             val uri = runCatching { Uri.parse(trimmed) }.getOrNull()
                             val target = if (uri?.scheme in setOf("http", "https") && !uri?.host.isNullOrBlank()) trimmed
                             else "https://www.google.com/search?q=${Uri.encode(trimmed)}"
-                            browserStartUrl = target
-                            browserAddress = target
+                            openBrowserUrl(target)
                         },
                         onWebView = { browserView = it },
+                        onPageChanged = ::recordBrowserPage,
+                        onSaveTabState = ::saveBrowserTabState,
+                        onNewTab = {
+                            saveBrowserTabState(activeBrowserTabId, browserView)
+                            openBrowserUrl("https://www.google.com", newTab = true)
+                        },
+                        onSelectTab = { selectedTab ->
+                            saveBrowserTabState(activeBrowserTabId, browserView)
+                            activeBrowserTabId = selectedTab.id
+                            browserAddress = selectedTab.url
+                        },
+                        onCloseTab = ::closeBrowserTab,
+                        onSaveBookmark = ::saveBookmark,
+                        onEditBookmark = { oldUrl, name, url ->
+                            updateBookmarks(bookmarks.map { if (it.url == oldUrl) SiteShortcut(name, url) else it })
+                        },
+                        onRemoveBookmark = { url -> updateBookmarks(bookmarks.filterNot { it.url == url }) },
+                        onOpenSaved = { url -> openBrowserUrl(url) },
+                        onOpenResult = { selectedResult = it },
                         onDownload = { url ->
                             linkText = url
                             inspectMedia(url)
                         },
-                        onHome = { tab = AppTab.Home }
+                        onHome = { openBrowserUrl("https://www.google.com") }
                     )
                     tab == AppTab.Downloads -> DownloadsScreen(
                         downloads = downloads,
@@ -447,17 +727,7 @@ private fun RantubeApp() {
                             val source = item.filePath
                             if (!prefs.contains("vault_pin_hash")) { tab = AppTab.Vault; message = "Create your vault PIN first, then move downloads into it." }
                             else if (source == null) message = "Rantube couldn't find that saved file."
-                            else {
-                                scope.launch {
-                                    runCatching {
-                                        withContext(Dispatchers.IO) { moveToVault(context, prefs, source, item.title) }
-                                    }.onSuccess { saved ->
-                                        vaultItems.add(0, saved)
-                                        downloads.removeAll { it.filePath == source }
-                                        message = "Moved to your locked vault. The public download copy was removed."
-                                    }.onFailure { message = "Rantube couldn't move that file into the vault. Please try again." }
-                                }
-                            }
+                            else pendingVaultMove = item
                         }
                     )
                     tab == AppTab.Vault -> VaultScreen(
@@ -503,24 +773,32 @@ private fun RantubeApp() {
                 contentColor = Color.White,
                 dragHandle = { androidx.compose.material3.BottomSheetDefaults.DragHandle(color = Muted) }
             ) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
+                Column(Modifier.fillMaxWidth().heightIn(max = 680.dp).padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
                     Text("Choose what to save", color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.Bold)
                     Spacer(Modifier.height(4.dp))
                     Text(mediaTitle, color = Muted, maxLines = 2, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
                     Spacer(Modifier.height(14.dp))
-                    Text("AUDIO", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.3.sp)
-                    availableFormats.filter { it.audioOnly }.forEach { format ->
-                        FormatChoice(format, selectedFormat == format) { selectedFormat = format }
-                    }
-                    Spacer(Modifier.height(10.dp))
-                    Text("VIDEO", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.3.sp)
                     val videoChoices = availableFormats.filterNot { it.audioOnly }
-                    (if (showAllFormats) videoChoices else videoChoices.take(2)).forEach { format ->
-                        FormatChoice(format, selectedFormat == format) { selectedFormat = format }
-                    }
-                    if (videoChoices.size > 2) {
-                        TextButton(onClick = { showAllFormats = !showAllFormats }, modifier = Modifier.fillMaxWidth()) {
-                            Text(if (showAllFormats) "Show fewer formats" else "Show all formats (${videoChoices.size})", color = Mint)
+                    LazyColumn(Modifier.weight(1f, fill = false).heightIn(max = 440.dp)) {
+                        item {
+                            Text("AUDIO", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.3.sp)
+                        }
+                        items(availableFormats.filter { it.audioOnly }) { format ->
+                            FormatChoice(format, selectedFormat == format) { selectedFormat = format }
+                        }
+                        item {
+                            Spacer(Modifier.height(10.dp))
+                            Text("VIDEO", color = Muted, fontSize = 11.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.3.sp)
+                        }
+                        items(if (showAllFormats) videoChoices else videoChoices.take(2)) { format ->
+                            FormatChoice(format, selectedFormat == format) { selectedFormat = format }
+                        }
+                        if (videoChoices.size > 2) {
+                            item {
+                                TextButton(onClick = { showAllFormats = !showAllFormats }, modifier = Modifier.fillMaxWidth()) {
+                                    Text(if (showAllFormats) "Show fewer formats" else "Show all formats (${videoChoices.size})", color = Mint)
+                                }
+                            }
                         }
                     }
                     Spacer(Modifier.height(12.dp))
@@ -539,6 +817,20 @@ private fun RantubeApp() {
         }
     }
 
+    if (showAddQuickLink) {
+        AddQuickLinkDialog(
+            onDismiss = { showAddQuickLink = false },
+            onSave = { name, url ->
+                if (quickLinks.any { it.url == url }) {
+                    message = "That shortcut is already on Home."
+                } else {
+                    updateQuickLinks(quickLinks + SiteShortcut(name, url))
+                }
+                showAddQuickLink = false
+            }
+        )
+    }
+
     if (showAddShortcut) {
         AddPrivateShortcutDialog(
             onDismiss = { showAddShortcut = false },
@@ -548,6 +840,49 @@ private fun RantubeApp() {
                 prefs.edit().putString("private_shortcuts", privateShortcuts.joinToString("\n") { "${it.name}|${it.url}" }).apply()
                 showAddShortcut = false
                 showPrivateShortcuts = true
+            }
+        )
+    }
+
+    pendingVaultMove?.let { item ->
+        AlertDialog(
+            onDismissRequest = { if (!movingVaultFile) pendingVaultMove = null },
+            containerColor = Panel,
+            title = { Text("Move to private vault?", color = Color.White) },
+            text = {
+                Text(
+                    "Move “${item.title}” into encrypted app storage and remove its public copy from Downloads?",
+                    color = Muted
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = !movingVaultFile,
+                    onClick = {
+                        val source = item.filePath ?: run {
+                            pendingVaultMove = null
+                            message = "Rantube couldn't find that saved file."
+                            return@TextButton
+                        }
+                        movingVaultFile = true
+                        scope.launch {
+                            runCatching {
+                                withContext(Dispatchers.IO) { moveToVault(context, prefs, source, item.title) }
+                            }.onSuccess { saved ->
+                                vaultItems.add(0, saved)
+                                downloads.removeAll { it.filePath == source }
+                                message = "Moved to your locked vault. The public Downloads copy was removed."
+                            }.onFailure {
+                                message = "Rantube couldn't move that file into the vault. The public copy was kept."
+                            }
+                            movingVaultFile = false
+                            pendingVaultMove = null
+                        }
+                    }
+                ) { Text(if (movingVaultFile) "Moving…" else "Move and remove public copy", color = Mint) }
+            },
+            dismissButton = {
+                TextButton(enabled = !movingVaultFile, onClick = { pendingVaultMove = null }) { Text("Cancel", color = Muted) }
             }
         )
     }
@@ -580,23 +915,30 @@ private fun HomeScreen(
     onPaste: () -> Unit,
     onSearch: () -> Unit,
     onShortcut: (SiteShortcut) -> Unit,
+    shortcuts: List<SiteShortcut>,
+    showManageShortcuts: Boolean,
+    onManageShortcuts: () -> Unit,
+    onAddQuickLink: () -> Unit,
+    onMoveQuickLink: (SiteShortcut, Int) -> Unit,
+    onRemoveQuickLink: (SiteShortcut) -> Unit,
     privateShortcuts: List<SiteShortcut>,
     showPrivateShortcuts: Boolean,
     onTogglePrivateShortcuts: () -> Unit,
     onAddPrivateShortcut: () -> Unit,
+    onRemovePrivateShortcut: (SiteShortcut) -> Unit,
+    onMovePrivateShortcut: (SiteShortcut, Int) -> Unit,
     onShareWebsite: () -> Unit,
     onShareRepository: () -> Unit,
     onImport: () -> Unit,
     onLibrary: () -> Unit,
-    onDownloads: () -> Unit
+    onDownloads: () -> Unit,
+    onBrowser: () -> Unit,
+    onVault: () -> Unit
 ) {
-    val shortcuts = listOf(
-        SiteShortcut("YouTube", "https://www.youtube.com"),
-        SiteShortcut("Instagram", "https://www.instagram.com"),
-        SiteShortcut("TikTok", "https://www.tiktok.com"),
-        SiteShortcut("Facebook", "https://www.facebook.com"),
-        SiteShortcut("Reddit", "https://www.reddit.com")
-    )
+    val isLink = remember(linkText) {
+        val uri = runCatching { Uri.parse(linkText.trim()) }.getOrNull()
+        uri?.scheme in setOf("http", "https") && !uri?.host.isNullOrBlank()
+    }
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(horizontal = 20.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp)
@@ -631,11 +973,11 @@ private fun HomeScreen(
                 value = linkText,
                 onValueChange = onLinkTextChange,
                 modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text("Search for a song or paste a link") },
+                placeholder = { Text("Search or paste a website link") },
                 leadingIcon = { Text("⌕", color = Mint, fontSize = 24.sp) },
                 trailingIcon = { TextButton(onClick = onPaste) { Text("Paste", color = Mint) } },
                 singleLine = true,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Search),
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text, imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { onSearch() }),
                 shape = RoundedCornerShape(22.dp),
                 colors = fieldColors()
@@ -648,27 +990,42 @@ private fun HomeScreen(
                 shape = RoundedCornerShape(24.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = Ink)
             ) {
-                Text("Search", fontWeight = FontWeight.Bold)
+                Text(if (isLink) "Open link" else "Search", fontWeight = FontWeight.Bold)
             }
         }
         item {
-            Text("QUICK LINKS", color = Muted, fontSize = 11.sp, letterSpacing = 1.7.sp, fontWeight = FontWeight.Bold)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("QUICK LINKS", color = Muted, fontSize = 11.sp, letterSpacing = 1.7.sp, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                TextButton(onClick = onManageShortcuts) { Text(if (showManageShortcuts) "Done" else "Edit", color = Mint) }
+            }
         }
         item {
             LazyRow(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                 items(shortcuts, key = { it.name }) { shortcut ->
-                    Card(
-                        modifier = Modifier.width(102.dp).clickable { onShortcut(shortcut) },
-                        colors = CardDefaults.cardColors(containerColor = Panel),
-                        shape = RoundedCornerShape(18.dp)
-                    ) {
-                        Column(Modifier.fillMaxWidth().padding(vertical = 13.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                            QuickLinkIcon(shortcut.name)
-                            Spacer(Modifier.height(7.dp))
-                            Text(shortcut.name, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Card(
+                            modifier = Modifier.width(102.dp).heightIn(min = 88.dp).clickable { onShortcut(shortcut) },
+                            colors = CardDefaults.cardColors(containerColor = Panel),
+                            shape = RoundedCornerShape(18.dp)
+                        ) {
+                            Column(Modifier.fillMaxWidth().padding(vertical = 13.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                                QuickLinkIcon(shortcut.name)
+                                Spacer(Modifier.height(7.dp))
+                                Text(shortcut.name, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                        if (showManageShortcuts) {
+                            Row {
+                                TextButton(onClick = { onMoveQuickLink(shortcut, -1) }) { Text("Up", color = Mint) }
+                                TextButton(onClick = { onMoveQuickLink(shortcut, 1) }) { Text("Down", color = Mint) }
+                                TextButton(onClick = { onRemoveQuickLink(shortcut) }) { Text("Remove", color = Color(0xFFFFA6A6)) }
+                            }
                         }
                     }
                 }
+            }
+            if (showManageShortcuts) {
+                TextButton(onClick = onAddQuickLink) { Text("＋ Add a shortcut", color = Mint) }
             }
         }
         item {
@@ -681,8 +1038,13 @@ private fun HomeScreen(
                     Text("Hidden until you choose to show them.", color = Muted, fontSize = 12.sp)
                     if (showPrivateShortcuts) {
                         privateShortcuts.forEach { shortcut ->
-                            TextButton(onClick = { onShortcut(shortcut) }, modifier = Modifier.fillMaxWidth()) {
-                                Text("↗  ${shortcut.name}", color = Mint, modifier = Modifier.fillMaxWidth())
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(onClick = { onShortcut(shortcut) }, modifier = Modifier.weight(1f)) {
+                                    Text("↗  ${shortcut.name}", color = Mint, modifier = Modifier.fillMaxWidth())
+                                }
+                                TextButton(onClick = { onMovePrivateShortcut(shortcut, -1) }) { Text("Up", color = Mint) }
+                                TextButton(onClick = { onMovePrivateShortcut(shortcut, 1) }) { Text("Down", color = Mint) }
+                                TextButton(onClick = { onRemovePrivateShortcut(shortcut) }) { Text("Remove", color = Color(0xFFFFA6A6)) }
                             }
                         }
                         TextButton(onClick = onAddPrivateShortcut) { Text("＋ Add a private site", color = Mint) }
@@ -693,8 +1055,10 @@ private fun HomeScreen(
         item {
             Text("YOUR MEDIA", color = Muted, fontSize = 11.sp, letterSpacing = 1.7.sp, fontWeight = FontWeight.Bold)
         }
+        item { FeatureCard("◎", "Browser", "Open a site, use tabs, or continue browsing.", onBrowser) }
+        item { FeatureCard("↓", "Downloads", "See active and finished downloads.", onDownloads) }
+        item { FeatureCard("▣", "Vault", "Keep selected downloads encrypted and private.", onVault) }
         item { FeatureCard("▤", "My files", "Play audio and video you choose from your phone.", onLibrary) }
-        item { FeatureCard("↓", "Downloads", "See what is saving and open finished files.", onDownloads) }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = onImport) { Text("Choose files", color = Mint) }
@@ -771,12 +1135,55 @@ private fun AddPrivateShortcutDialog(onDismiss: () -> Unit, onSave: (String, Str
 }
 
 @Composable
+private fun AddQuickLinkDialog(onDismiss: () -> Unit, onSave: (String, String) -> Unit) {
+    var name by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf<String?>(null) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Panel,
+        title = { Text("Add a shortcut", color = Color.White) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(name, { name = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Name") }, colors = fieldColors())
+                OutlinedTextField(url, { url = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Website address") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), colors = fieldColors())
+                error?.let { Text(it, color = Color(0xFFFFA6A6), fontSize = 12.sp) }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val target = url.trim().let { if (it.startsWith("http://") || it.startsWith("https://")) it else "https://$it" }
+                if (name.isBlank() || Uri.parse(target).host.isNullOrBlank()) error = "Enter a name and a valid website address."
+                else onSave(name.trim(), target)
+            }) { Text("Save", color = Mint) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = Muted) } }
+    )
+}
+
+@Composable
 private fun BrowserScreen(
     startUrl: String,
     address: String,
+    tabs: List<BrowserTab>,
+    activeTabId: String,
+    savedState: Bundle?,
+    speedDials: List<SiteShortcut>,
+    bookmarks: List<SiteShortcut>,
+    history: List<MediaEntry>,
     onAddressChange: (String) -> Unit,
     onSearch: (String) -> Unit,
     onWebView: (WebView?) -> Unit,
+    onPageChanged: (String, String, String) -> Unit,
+    onSaveTabState: (String, WebView?) -> Unit,
+    onNewTab: () -> Unit,
+    onSelectTab: (BrowserTab) -> Unit,
+    onCloseTab: (String) -> Unit,
+    onSaveBookmark: (String, String) -> Unit,
+    onEditBookmark: (String, String, String) -> Unit,
+    onRemoveBookmark: (String) -> Unit,
+    onOpenSaved: (String) -> Unit,
+    onOpenResult: (PageVideo) -> Unit,
     onDownload: (String) -> Unit,
     onHome: () -> Unit
 ) {
@@ -784,9 +1191,15 @@ private fun BrowserScreen(
     var view by remember { mutableStateOf<WebView?>(null) }
     var pageVideos by remember { mutableStateOf<List<PageVideo>>(emptyList()) }
     var showPageVideos by remember { mutableStateOf(false) }
+    var showTabs by remember { mutableStateOf(false) }
+    var showSpeedDial by remember { mutableStateOf(false) }
+    var showBookmarks by remember { mutableStateOf(false) }
+    var showHistory by remember { mutableStateOf(false) }
+    var editingBookmark by remember { mutableStateOf<SiteShortcut?>(null) }
+    var addingBookmark by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-            TextButton(onClick = onHome) { Text("⌂", color = Mint, fontSize = 20.sp) }
+            TextButton(onClick = onHome) { Text("Home", color = Mint) }
             OutlinedTextField(
                 value = address,
                 onValueChange = onAddressChange,
@@ -798,71 +1211,204 @@ private fun BrowserScreen(
                 shape = RoundedCornerShape(22.dp),
                 colors = fieldColors()
             )
-            TextButton(onClick = { onSearch(address) }) { Text("Go", color = Mint) }
+            TextButton(onClick = { showTabs = !showTabs }) { Text("${tabs.size} tabs", color = Mint) }
         }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
             TextButton(onClick = { if (view?.canGoBack() == true) view?.goBack() }) { Text("‹ Back", color = Mint) }
+            TextButton(onClick = { if (view?.canGoForward() == true) view?.goForward() }) { Text("Forward ›", color = Mint) }
             TextButton(onClick = { view?.reload() }) { Text("Refresh", color = Mint) }
+            TextButton(onClick = onNewTab) { Text("+ Tab", color = Mint) }
         }
-        AndroidView(
-            modifier = Modifier.weight(1f).fillMaxWidth().background(Color.White, RoundedCornerShape(18.dp)),
-            factory = { ctx ->
-                WebView(ctx).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.loadsImagesAutomatically = true
-                    settings.mediaPlaybackRequiresUserGesture = true
-                    webViewClient = object : WebViewClient() {
-                        override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = false
-                        override fun onPageFinished(view: WebView, url: String) {
-                            onAddressChange(url)
-                            val script = """(()=>JSON.stringify(Array.from(document.querySelectorAll('a[href]')).map(a=>({url:a.href,title:(a.innerText||a.getAttribute('title')||'Video').trim().replace(/\s+/g,' ')})).filter(x=>/(youtube\.com\/(watch|shorts)|youtu\.be\/|instagram\.com\/(reel|p)\/|tiktok\.com\/@[^/]+\/video\/)/i.test(x.url)).filter((x,i,all)=>all.findIndex(y=>y.url===x.url)===i).slice(0,12)))()"""
-                            view.evaluateJavascript(script) { raw ->
-                                runCatching {
-                                    val encoded = JSONObject("{\"value\":$raw}").getString("value")
-                                    val array = JSONArray(encoded)
-                                    (0 until array.length()).map { i -> array.getJSONObject(i) }
-                                        .map { PageVideo(it.optString("title", "Video"), it.optString("url")) }
-                                        .filter { it.url.isNotBlank() }
-                                }.onSuccess { pageVideos = it; showPageVideos = false }
+        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            TextButton(onClick = { showSpeedDial = !showSpeedDial; showBookmarks = false; showHistory = false }) { Text("Speed dial", color = Mint) }
+            TextButton(onClick = { showBookmarks = !showBookmarks; showSpeedDial = false; showHistory = false }) { Text("Bookmarks", color = Mint) }
+            TextButton(onClick = { showHistory = !showHistory; showSpeedDial = false; showBookmarks = false }) { Text("History", color = Mint) }
+            TextButton(onClick = { addingBookmark = true }) { Text("＋ Bookmark", color = Mint) }
+        }
+        if (showTabs) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(tabs, key = { it.id }) { browserTab ->
+                    Card(
+                        modifier = Modifier.width(190.dp).clickable { onSelectTab(browserTab) },
+                        colors = CardDefaults.cardColors(containerColor = if (browserTab.id == activeTabId) Color(0xFF203C37) else Panel),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Row(Modifier.fillMaxWidth().padding(start = 12.dp, top = 6.dp, bottom = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(browserTab.title, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 13.sp)
+                                Text(Uri.parse(browserTab.url).host ?: browserTab.url, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 11.sp)
+                            }
+                            TextButton(onClick = { onCloseTab(browserTab.id) }) { Text("Close", color = Muted) }
+                        }
+                    }
+                }
+            }
+        }
+        if (showSpeedDial) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(speedDials, key = { it.name }) { shortcut ->
+                    Card(
+                        modifier = Modifier.width(90.dp).clickable { onOpenSaved(shortcut.url) },
+                        colors = CardDefaults.cardColors(containerColor = Panel),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Column(Modifier.fillMaxWidth().padding(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                            QuickLinkIcon(shortcut.name)
+                            Text(shortcut.name, color = Color.White, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }
+        if (showBookmarks) {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 142.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                items(bookmarks, key = { it.url }) { bookmark ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        TextButton(onClick = { onOpenSaved(bookmark.url) }, modifier = Modifier.weight(1f)) {
+                            Text(bookmark.name, color = Color.White, modifier = Modifier.fillMaxWidth(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        TextButton(onClick = { editingBookmark = bookmark }) { Text("Edit", color = Mint) }
+                        TextButton(onClick = { onRemoveBookmark(bookmark.url) }) { Text("Remove", color = Color(0xFFFFA6A6)) }
+                    }
+                }
+            }
+        }
+        if (showHistory) {
+            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 142.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                items(history, key = { it.uri }) { entry ->
+                    TextButton(onClick = { onOpenSaved(entry.uri) }, modifier = Modifier.fillMaxWidth()) {
+                        Text(entry.title, color = Color.White, modifier = Modifier.fillMaxWidth(), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+        key(activeTabId) {
+            AndroidView(
+                modifier = Modifier.weight(1f).fillMaxWidth().background(Color.White, RoundedCornerShape(18.dp)),
+                factory = { ctx ->
+                    WebView(ctx).apply {
+                        settings.javaScriptEnabled = true
+                        settings.domStorageEnabled = true
+                        settings.loadsImagesAutomatically = true
+                        settings.mediaPlaybackRequiresUserGesture = true
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = false
+                            override fun onPageFinished(view: WebView, url: String) {
+                                onPageChanged(activeTabId, url, view.title.orEmpty())
+                                val script = """(()=>JSON.stringify(Array.from(document.querySelectorAll('a[href]')).map(a=>({url:a.href,title:(a.innerText||a.getAttribute('title')||'').trim().replace(/\s+/g,' ')})).filter(x=>x.title&&/(youtube\.com\/(watch|shorts)|youtu\.be\/|instagram\.com\/(reel|p)\/|tiktok\.com\/@[^/]+\/video\/)/i.test(x.url)).filter((x,i,all)=>all.findIndex(y=>y.url===x.url)===i).slice(0,12)))()"""
+                                view.evaluateJavascript(script) { raw ->
+                                    runCatching {
+                                        val encoded = JSONObject("{\"value\":$raw}").getString("value")
+                                        val array = JSONArray(encoded)
+                                        (0 until array.length()).map { i -> array.getJSONObject(i) }
+                                            .map { PageVideo(it.optString("title"), it.optString("url")) }
+                                            .filter { it.url.isNotBlank() && it.title.isNotBlank() }
+                                    }.onSuccess { pageVideos = it; showPageVideos = false }
+                                }
+                            }
+                        }
+                        webChromeClient = WebChromeClient()
+                        view = this
+                        onWebView(this)
+                        val restored = savedState?.let { restoreState(Bundle(it)) }
+                        if (restored == null) loadUrl(startUrl)
+                    }
+                },
+                update = { webView ->
+                    view = webView
+                    onWebView(webView)
+                }
+            )
+        }
+        if (pageVideos.isNotEmpty()) {
+            TextButton(onClick = { showPageVideos = !showPageVideos }, modifier = Modifier.fillMaxWidth()) {
+                Text(if (showPageVideos) "Hide supported links (${pageVideos.size})" else "Show supported links (${pageVideos.size})", color = Mint)
+            }
+            if (showPageVideos) {
+                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 140.dp)) {
+                    items(pageVideos, key = { it.url }) { video ->
+                        Card(
+                            modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp).clickable { onOpenResult(video) },
+                            colors = CardDefaults.cardColors(containerColor = Panel),
+                            shape = RoundedCornerShape(13.dp)
+                        ) {
+                            Row(Modifier.fillMaxWidth().padding(start = 12.dp, top = 4.dp, bottom = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(video.title, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(Uri.parse(video.url).host.orEmpty(), color = Muted, fontSize = 11.sp)
+                                }
+                                TextButton(onClick = { onDownload(video.url) }) { Text("Download", color = Mint) }
                             }
                         }
                     }
-                    webChromeClient = WebChromeClient()
-                    view = this
-                    onWebView(this)
-                    loadUrl(startUrl)
                 }
-            },
-            update = { webView ->
-                view = webView
-                onWebView(webView)
             }
-        )
-        Spacer(Modifier.height(9.dp))
+        } else {
+            Text("No supported video links were detected on this page.", color = Muted, fontSize = 12.sp, modifier = Modifier.padding(vertical = 4.dp))
+        }
         Button(
             onClick = { view?.url?.let(onDownload) },
             enabled = view?.url?.startsWith("http") == true,
             modifier = Modifier.fillMaxWidth().height(52.dp),
             shape = RoundedCornerShape(25.dp),
             colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = Ink)
-        ) { Text("↓  Download this video", fontWeight = FontWeight.Bold) }
-        if (pageVideos.isNotEmpty()) {
-            TextButton(onClick = { showPageVideos = !showPageVideos }, modifier = Modifier.fillMaxWidth()) {
-                Text(if (showPageVideos) "Hide videos found (${pageVideos.size})" else "Show videos found (${pageVideos.size})", color = Mint)
-            }
-            if (showPageVideos) pageVideos.take(5).forEach { video ->
-                Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(video.title, color = Color.White, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                    TextButton(onClick = { onDownload(video.url) }) { Text("↓", color = Mint, fontSize = 20.sp) }
-                }
-            }
-        }
+        ) { Text("↓  Download current page media", fontWeight = FontWeight.Bold) }
     }
     LaunchedEffect(startUrl, view) {
         if (view != null && view?.url != startUrl) view?.loadUrl(startUrl)
     }
-    DisposableEffect(view) { onDispose { onWebView(null) } }
+    DisposableEffect(view, activeTabId) {
+        onDispose {
+            onSaveTabState(activeTabId, view)
+            onWebView(null)
+            view?.destroy()
+        }
+    }
+    if (addingBookmark) {
+        BookmarkDialog(
+            initialName = Uri.parse(address).host ?: "",
+            initialUrl = address,
+            onDismiss = { addingBookmark = false },
+            onSave = { name, url -> onSaveBookmark(name, url); addingBookmark = false }
+        )
+    }
+    editingBookmark?.let { bookmark ->
+        BookmarkDialog(
+            initialName = bookmark.name,
+            initialUrl = bookmark.url,
+            onDismiss = { editingBookmark = null },
+            onSave = { name, url -> onEditBookmark(bookmark.url, name, url); editingBookmark = null }
+        )
+    }
+}
+
+@Composable
+private fun BookmarkDialog(
+    initialName: String,
+    initialUrl: String,
+    onDismiss: () -> Unit,
+    onSave: (String, String) -> Unit
+) {
+    var name by remember(initialName, initialUrl) { mutableStateOf(initialName) }
+    var url by remember(initialName, initialUrl) { mutableStateOf(initialUrl) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Panel,
+        title = { Text("Bookmark", color = Color.White) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(name, { name = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Name") }, colors = fieldColors())
+                OutlinedTextField(url, { url = it }, modifier = Modifier.fillMaxWidth(), singleLine = true, label = { Text("Website address") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), colors = fieldColors())
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                val parsed = runCatching { Uri.parse(url.trim()) }.getOrNull()
+                if (name.isNotBlank() && parsed?.scheme in setOf("http", "https") && !parsed?.host.isNullOrBlank()) onSave(name.trim(), url.trim())
+            }) { Text("Save", color = Mint) }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel", color = Muted) } }
+    )
 }
 
 @Composable
@@ -894,63 +1440,123 @@ private fun DownloadsScreen(
     onShare: (DownloadEntry) -> Unit,
     onMoveToVault: (DownloadEntry) -> Unit
 ) {
+    val active = downloads.filter { it.status in setOf("Starting", "Extracting", "Downloading") }
+    val finished = downloads.filterNot { it.status in setOf("Starting", "Extracting", "Downloading") }
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
-        ScreenHeading("Downloads", "Saved files are in Files → Downloads → Rantube")
-        if (downloads.isEmpty()) EmptyState("No downloads yet", "Search for a video or paste a link on Home, then choose Download.")
-        else LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            items(downloads, key = { it.id }) { item ->
-                Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
-                    Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                        Text(item.title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            when {
-                                item.status == "Downloading" -> "${item.progress.coerceAtLeast(0)}% · ${item.etaSeconds?.let(::formatRemainingTime) ?: "Calculating time left"}"
-                                item.status == "Complete" -> "Complete"
-                                else -> item.status
-                            },
-                            color = if (item.status.startsWith("Failed") || item.status.startsWith("Link page")) Color(0xFFFFA6A6) else Muted,
-                            fontSize = 13.sp
-                        )
-                        if (item.failureReason != null) {
-                            Spacer(Modifier.height(4.dp))
-                            Text(item.failureReason, color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
-                        }
-                        if (item.status == "Starting" || item.status == "Extracting" || item.status == "Downloading") {
-                            Spacer(Modifier.height(10.dp))
-                            if (item.progress >= 0) {
-                                LinearProgressIndicator(
-                                    progress = { (item.progress / 100f).coerceIn(0f, 1f) },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    color = Mint,
-                                    trackColor = Color(0xFF35434D)
-                                )
-                            } else {
-                                LinearProgressIndicator(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    color = Mint,
-                                    trackColor = Color(0xFF35434D)
-                                )
-                            }
-                        } else if (item.status == "Complete") {
-                            Spacer(Modifier.height(10.dp))
-                            LinearProgressIndicator(
-                                progress = { 1f },
-                                modifier = Modifier.fillMaxWidth(),
-                                color = Mint,
-                                trackColor = Color(0xFF35434D)
-                            )
-                            Spacer(Modifier.height(4.dp))
-                            Row {
-                                TextButton(onClick = { onOpen(item) }) { Text("Open", color = Mint) }
-                                TextButton(onClick = { onShare(item) }) { Text("Share file", color = Mint) }
-                                TextButton(onClick = { onMoveToVault(item) }) { Text("Move to vault", color = Mint) }
-                            }
-                        }
+        ScreenHeading("Downloads", "Files app: Downloads/Rantube. Gallery apps can show supported media.")
+        if (downloads.isEmpty()) {
+            EmptyState("No downloads yet", "Search for something or open a media link, then choose a format to save it.")
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item { Text("In progress (${active.size})", color = Mint, fontWeight = FontWeight.Bold, fontSize = 16.sp) }
+                if (active.isEmpty()) {
+                    item { Text("Nothing is downloading right now.", color = Muted, fontSize = 13.sp) }
+                } else {
+                    items(active, key = { it.id }) { item ->
+                        DownloadCard(item, onOpen, onShare, onMoveToVault)
+                    }
+                }
+                item { Text("Finished (${finished.size})", color = Mint, fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.padding(top = 8.dp)) }
+                if (finished.isEmpty()) {
+                    item { Text("Finished files and any failures will appear here.", color = Muted, fontSize = 13.sp) }
+                } else {
+                    items(finished, key = { it.id }) { item ->
+                        DownloadCard(item, onOpen, onShare, onMoveToVault)
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DownloadCard(
+    item: DownloadEntry,
+    onOpen: (DownloadEntry) -> Unit,
+    onShare: (DownloadEntry) -> Unit,
+    onMoveToVault: (DownloadEntry) -> Unit
+) {
+    Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(16.dp)) {
+        Column(Modifier.fillMaxWidth().padding(16.dp)) {
+            Text(item.title, color = Color.White, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(6.dp))
+            Text(
+                when {
+                    item.status == "Downloading" -> "${item.progress.coerceAtLeast(0)}% · ${item.etaSeconds?.let(::formatRemainingTime) ?: "Time remaining unavailable"}"
+                    item.status == "Complete" -> "Complete"
+                    else -> item.status
+                },
+                color = if (item.status.startsWith("Failed") || item.status.startsWith("Link page")) Color(0xFFFFA6A6) else Muted,
+                fontSize = 13.sp
+            )
+            item.failureReason?.let {
+                Spacer(Modifier.height(4.dp))
+                Text(it, color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
+            }
+            if (item.status in setOf("Starting", "Extracting", "Downloading")) {
+                Spacer(Modifier.height(10.dp))
+                if (item.progress >= 0) {
+                    LinearProgressIndicator(
+                        progress = { (item.progress / 100f).coerceIn(0f, 1f) },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = Mint,
+                        trackColor = Color(0xFF35434D)
+                    )
+                } else {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth(), color = Mint, trackColor = Color(0xFF35434D))
+                }
+            } else if (item.status == "Complete") {
+                Spacer(Modifier.height(10.dp))
+                LinearProgressIndicator(progress = { 1f }, modifier = Modifier.fillMaxWidth(), color = Mint, trackColor = Color(0xFF35434D))
+                Row {
+                    TextButton(onClick = { onOpen(item) }) { Text("Open", color = Mint) }
+                    TextButton(onClick = { onShare(item) }) { Text("Share", color = Mint) }
+                    TextButton(onClick = { onMoveToVault(item) }) { Text("Move to vault", color = Mint) }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ResultDetailScreen(
+    result: PageVideo,
+    onBack: () -> Unit,
+    onOpenPage: () -> Unit,
+    onDownload: () -> Unit
+) {
+    val source = Uri.parse(result.url).host ?: "Website"
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
+        TextButton(onClick = onBack, modifier = Modifier.padding(top = 8.dp)) { Text("‹  Back to browser", color = Mint) }
+        Card(colors = CardDefaults.cardColors(containerColor = Panel), shape = RoundedCornerShape(22.dp)) {
+            Column(Modifier.fillMaxWidth().padding(20.dp)) {
+                Box(
+                    Modifier.fillMaxWidth().height(170.dp).background(Color(0xFF253843), RoundedCornerShape(16.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("No preview image provided by this page", color = Muted, fontSize = 14.sp)
+                }
+                Spacer(Modifier.height(16.dp))
+                Text(result.title, color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(5.dp))
+                Text(source, color = Mint, fontSize = 14.sp)
+                Spacer(Modifier.height(10.dp))
+                Text("Creator, duration, file size, and in-app playback are not available from this link preview. Open the source page to play it.", color = Muted, fontSize = 13.sp, lineHeight = 19.sp)
+            }
+        }
+        Spacer(Modifier.height(16.dp))
+        OutlinedButton(
+            onClick = onOpenPage,
+            modifier = Modifier.fillMaxWidth().height(52.dp),
+            shape = RoundedCornerShape(26.dp)
+        ) { Text("Open source page", color = Mint) }
+        Spacer(Modifier.height(9.dp))
+        Button(
+            onClick = onDownload,
+            modifier = Modifier.fillMaxWidth().height(54.dp),
+            shape = RoundedCornerShape(27.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = Mint, contentColor = Ink)
+        ) { Text("↓  Download options", fontWeight = FontWeight.Bold) }
     }
 }
 
@@ -969,6 +1575,10 @@ private fun VaultScreen(
     var pin by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
     var error by remember { mutableStateOf("") }
+    var pendingDelete by remember { mutableStateOf<VaultEntry?>(null) }
+    LaunchedEffect(unlocked) {
+        if (!unlocked) pendingDelete = null
+    }
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
         ScreenHeading("Private vault", "Your hidden videos are encrypted on this phone")
         if (!unlocked) {
@@ -1006,12 +1616,24 @@ private fun VaultScreen(
                             Spacer(Modifier.width(10.dp))
                             Text(entry.title, color = Color.White, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
                             TextButton(onClick = { onOpen(entry) }) { Text("Play", color = Mint) }
-                            TextButton(onClick = { onDelete(entry) }) { Text("Delete", color = Muted) }
+                            TextButton(onClick = { pendingDelete = entry }) { Text("Delete", color = Color(0xFFFFA6A6)) }
                         }
                     }
                 }
             }
         }
+    }
+    pendingDelete?.let { entry ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = Panel,
+            title = { Text("Delete permanently?", color = Color.White) },
+            text = { Text("This removes the encrypted file from your vault and cannot be undone.", color = Muted) },
+            confirmButton = {
+                TextButton(onClick = { onDelete(entry); pendingDelete = null }) { Text("Delete permanently", color = Color(0xFFFFA6A6)) }
+            },
+            dismissButton = { TextButton(onClick = { pendingDelete = null }) { Text("Cancel", color = Mint) } }
+        )
     }
 }
 
@@ -1059,7 +1681,7 @@ private fun LibraryScreen(
 }
 
 @Composable
-private fun PlayerScreen(item: MediaEntry, onBack: () -> Unit) {
+private fun PlayerScreen(item: MediaEntry, sourceLabel: String, onBack: () -> Unit) {
     val context = LocalContext.current
     val player = remember(item.uri) {
         ExoPlayer.Builder(context).build().apply {
@@ -1070,7 +1692,7 @@ private fun PlayerScreen(item: MediaEntry, onBack: () -> Unit) {
     }
     DisposableEffect(player) { onDispose { player.release() } }
     Column(Modifier.fillMaxSize().padding(20.dp)) {
-        TextButton(onClick = onBack) { Text("‹  Library", color = Mint) }
+        TextButton(onClick = onBack) { Text("‹  Back", color = Mint) }
         Spacer(Modifier.height(12.dp))
         AndroidView(
             factory = { ctx -> PlayerView(ctx).apply { this.player = player } },
@@ -1080,7 +1702,7 @@ private fun PlayerScreen(item: MediaEntry, onBack: () -> Unit) {
         Spacer(Modifier.height(16.dp))
         Text(item.title, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 19.sp)
         Spacer(Modifier.height(5.dp))
-        Text("Playing from your selected files", color = Muted, fontSize = 13.sp)
+        Text("Playing from $sourceLabel", color = Muted, fontSize = 13.sp)
     }
 }
 
@@ -1146,11 +1768,11 @@ private fun BottomBar(tab: AppTab, onSelect: (AppTab) -> Unit) {
     ) {
         AppTab.entries.forEach { item ->
             Column(
-                Modifier.clickable { onSelect(item) }.padding(horizontal = 7.dp, vertical = 4.dp),
+                Modifier.weight(1f).heightIn(min = 52.dp).clickable { onSelect(item) }.padding(horizontal = 4.dp, vertical = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(item.mark, color = if (tab == item) Mint else Muted, fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                Text(item.label, color = if (tab == item) Mint else Muted, fontSize = 10.sp)
+                Text(item.label, color = if (tab == item) Mint else Muted, fontSize = 11.sp)
             }
         }
     }
